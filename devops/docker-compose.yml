@@ -1,0 +1,47 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lms-acel-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-acel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-acel_secret}
+      POSTGRES_DB: ${POSTGRES_DB:-lms_acel}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-acel} -d ${POSTGRES_DB:-lms_acel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    profiles: ["full"]
+    build:
+      context: ..
+      dockerfile: devops/Dockerfile.backend
+    container_name: lms-acel-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      NODE_ENV: development
+      PORT: 4000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-acel}:${POSTGRES_PASSWORD:-acel_secret}@postgres:5432/${POSTGRES_DB:-lms_acel}
+      JWT_SECRET: ${JWT_SECRET:-dev-only-change-in-production-acel-secret}
+      JWT_EXPIRES_IN_HOURS: ${JWT_EXPIRES_IN_HOURS:-168}
+      COOKIE_NAME: ${COOKIE_NAME:-acel_session}
+      COOKIE_SECURE: "false"
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+      UPLOAD_DIR: /app/uploads
+    ports:
+      - "${BACKEND_PORT:-4000}:4000"
+    volumes:
+      - uploads_data:/app/uploads
+
+volumes:
+  postgres_data:
+  uploads_data:
