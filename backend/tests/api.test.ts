@@ -9,6 +9,131 @@ import { AppConfig } from '../src/config/env';
 import { createDatabase, Database } from '../src/db/client';
 import { runMigrations } from '../src/db/migrate';
 import { runSeed } from '../src/db/seed';
+import { parseBulkQuestionsFile } from '../src/services/questionImport.service';
+
+// Helper to build a minimal valid uncompressed (.docx) ZIP containing word/document.xml
+function crc32(buf: Buffer): number {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function buildMinimalDocx(paragraphs: string[]): Buffer {
+  const escapeXml = (s: string) =>
+    s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const body = paragraphs.map((p) => `<w:p><w:r><w:t>${escapeXml(p)}</w:t></w:r></w:p>`).join('');
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${body}</w:body></w:document>`;
+
+  const files: Array<{ name: string; data: Buffer }> = [
+    { name: 'word/document.xml', data: Buffer.from(xml, 'utf-8') },
+    {
+      name: '[Content_Types].xml',
+      data: Buffer.from(
+        '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="xml" ContentType="application/xml"/></Types>',
+        'utf-8',
+      ),
+    },
+  ];
+
+  const localParts: Buffer[] = [];
+  const centralParts: Buffer[] = [];
+  let offset = 0;
+
+  for (const file of files) {
+    const nameBuf = Buffer.from(file.name, 'utf-8');
+    const crc = crc32(file.data);
+
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt16LE(0, 10);
+    local.writeUInt16LE(0, 12);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(file.data.length, 18);
+    local.writeUInt32LE(file.data.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    localParts.push(local, file.data);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt16LE(0, 12);
+    central.writeUInt16LE(0, 14);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(file.data.length, 20);
+    central.writeUInt32LE(file.data.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centralParts.push(central);
+
+    offset += local.length + file.data.length;
+  }
+
+  const centralBuf = Buffer.concat(centralParts);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(files.length, 8);
+  eocd.writeUInt16LE(files.length, 10);
+  eocd.writeUInt32LE(centralBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localParts, centralBuf, eocd]);
+}
+
+function buildMinimalPdf(lines: string[]): Buffer {
+  const escapePdf = (s: string) => s.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)');
+  const textCommands = [
+    'BT',
+    '/F1 12 Tf',
+    '50 750 Td',
+    '16 TL',
+    ...lines.map((line) => `(${escapePdf(line)}) Tj T*`),
+    'ET',
+  ].join('\n');
+
+  const objects = [
+    '1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n',
+    '2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n',
+    '3 0 obj\n<< /Type /Page /Parent 2 0 R /Resources << /Font << /F1 4 0 R >> >> /MediaBox [0 0 612 792] /Contents 5 0 R >>\nendobj\n',
+    '4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n',
+    `5 0 obj\n<< /Length ${Buffer.byteLength(textCommands, 'utf-8')} >>\nstream\n${textCommands}\nendstream\nendobj\n`,
+  ];
+
+  let pdf = '%PDF-1.4\n';
+  const offsets: number[] = [0];
+  for (const obj of objects) {
+    offsets.push(Buffer.byteLength(pdf, 'utf-8'));
+    pdf += obj;
+  }
+  const xrefOffset = Buffer.byteLength(pdf, 'utf-8');
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`;
+  for (let i = 1; i <= objects.length; i++) {
+    pdf += `${String(offsets[i]).padStart(10, '0')} 00000 n \n`;
+  }
+  pdf += `trailer << /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`;
+  return Buffer.from(pdf, 'utf-8');
+}
 
 describe('LMS Bahasa Jepang Acel Chanel — Backend API Integration Tests', () => {
   let db: Database;
@@ -420,5 +545,158 @@ describe('LMS Bahasa Jepang Acel Chanel — Backend API Integration Tests', () =
 
     expect(third.status).toBe(429);
     expect(third.body.error.code).toBe('TOO_MANY_ATTEMPTS');
+  });
+
+  it('supports bulk question import for Word (.docx), PDF (.pdf), txt template, and rejects unsupported formats', async () => {
+    const { agent: adminAgent } = await loginAs('admin@acelchanel.id', 'Admin123!');
+    const modsRes = await adminAgent.get('/api/admin/modules');
+    const kenchiku = modsRes.body.find((m: { slug: string }) => m.slug === 'tg2-kenchiku');
+
+    // Text template for Word/PDF
+    const txtTpl = await adminAgent.get('/api/admin/questions/template?format=txt');
+    expect(txtTpl.status).toBe(200);
+    expect(txtTpl.headers['content-type']).toMatch(/text\/plain/);
+    expect(txtTpl.text).toContain('Jawaban: A');
+
+    // Unsupported extension rejected
+    const badExt = await adminAgent
+      .post('/api/admin/questions/import')
+      .field('module_id', String(kenchiku.id))
+      .attach('file', Buffer.from('plain text'), {
+        filename: 'soal.txt',
+        contentType: 'text/plain',
+      });
+    expect(badExt.status).toBe(400);
+    expect(badExt.body.error.code).toBe('INVALID_FILE');
+
+    // Valid Word (.docx) import with explicit keys and explanations
+    const docxBuf = buildMinimalDocx([
+      'BAB 1',
+      '1:',
+      'Arti kata 安全 (あんぜん) adalah apa?',
+      'A. Bahaya',
+      '*B. Keselamatan',
+      'C. Pondasi',
+      'D. Atap',
+      'Pembahasan: 安全 berarti keselamatan.',
+      '2:',
+      'Alat pelindung kepala disebut apa?',
+      'A. Sarung tangan',
+      'B. Sepatu',
+      'C. Helm keselamatan',
+      'D. Kacamata',
+      'Jawaban: C',
+      'Pembahasan: ヘルメット adalah helm keselamatan.',
+    ]);
+
+    const docxImport = await adminAgent
+      .post('/api/admin/questions/import')
+      .field('module_id', String(kenchiku.id))
+      .field('source_label', 'WordTest')
+      .attach('file', docxBuf, {
+        filename: 'soal-word.docx',
+        contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      });
+    expect(docxImport.status).toBe(201);
+    expect(docxImport.body.file_type).toBe('docx');
+    expect(docxImport.body.imported_count).toBe(2);
+    expect(docxImport.body.questions_with_explicit_key).toBe(2);
+    expect(docxImport.body.questions_using_default_key).toBe(0);
+
+    // Valid PDF import with explicit key
+    const validPdfBuf = buildMinimalPdf([
+      '1:',
+      'What does ashiba mean?',
+      'A. Scaffolding',
+      'B. Concrete',
+      'C. Roof',
+      'D. Wall',
+      'Jawaban: A',
+      'Pembahasan: Ashiba means scaffolding.',
+    ]);
+    const pdfImport = await adminAgent
+      .post('/api/admin/questions/import')
+      .field('module_id', String(kenchiku.id))
+      .field('source_label', 'PdfTest')
+      .attach('file', validPdfBuf, {
+        filename: 'soal-test.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(pdfImport.status).toBe(201);
+    expect(pdfImport.body.file_type).toBe('pdf');
+    expect(pdfImport.body.imported_count).toBe(1);
+    expect(pdfImport.body.questions_with_explicit_key).toBe(1);
+
+    // PDF without answer key rejected when strict_answer_key=true
+    const noKeyPdfBuf = buildMinimalPdf([
+      '1:',
+      'Question without key?',
+      'A. Opt 1',
+      'B. Opt 2',
+      'C. Opt 3',
+      'D. Opt 4',
+    ]);
+    const strictReject = await adminAgent
+      .post('/api/admin/questions/import')
+      .field('module_id', String(kenchiku.id))
+      .field('strict_answer_key', 'true')
+      .attach('file', noKeyPdfBuf, {
+        filename: 'nokey.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(strictReject.status).toBe(422);
+    expect(strictReject.body.error.code).toBe('IMPORT_VALIDATION_ERROR');
+
+    // PDF missing option D returns 422
+    const brokenPdfBuf = buildMinimalPdf([
+      '1:',
+      'Incomplete question?',
+      'A. Opt 1',
+      'B. Opt 2',
+      'C. Opt 3',
+    ]);
+    const brokenReject = await adminAgent
+      .post('/api/admin/questions/import')
+      .field('module_id', String(kenchiku.id))
+      .attach('file', brokenPdfBuf, {
+        filename: 'broken.pdf',
+        contentType: 'application/pdf',
+      });
+    expect(brokenReject.status).toBe(422);
+    expect(brokenReject.body.error.code).toBe('IMPORT_VALIDATION_ERROR');
+  });
+
+  it('parses real GAKKA and JITSUGI sample PDFs cleanly when present in repo root', async () => {
+    const repoRoot = path.resolve(__dirname, '../..');
+    const gakkaPath = path.join(repoRoot, 'GAKKA_260706_083817.pdf');
+    const jitsugiPath = path.join(repoRoot, 'JITSUGI_260706_083808.pdf');
+
+    if (fs.existsSync(gakkaPath)) {
+      const res = await parseBulkQuestionsFile('GAKKA_260706_083817.pdf', fs.readFileSync(gakkaPath), {
+        sourceLabel: 'Gakka (学科)',
+        defaultCorrectOption: 'A',
+        strictAnswerKey: false,
+      });
+      expect(res.fileType).toBe('pdf');
+      expect(res.questions).toHaveLength(167);
+      for (const q of res.questions) {
+        expect(q.options).toHaveLength(4);
+        expect(q.options.every((o) => o.trim().length > 0)).toBe(true);
+      }
+    }
+
+    if (fs.existsSync(jitsugiPath)) {
+      const res = await parseBulkQuestionsFile('JITSUGI_260706_083808.pdf', fs.readFileSync(jitsugiPath), {
+        sourceLabel: 'Jitsugi (実技)',
+        defaultCorrectOption: 'A',
+        strictAnswerKey: false,
+      });
+      expect(res.fileType).toBe('pdf');
+      expect(res.questions).toHaveLength(140);
+      for (const q of res.questions) {
+        expect(q.options).toHaveLength(4);
+        expect(q.options.every((o) => o.trim().length > 0)).toBe(true);
+      }
+    }
   });
 });

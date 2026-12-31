@@ -49,7 +49,8 @@ DATABASE_URL=pglite://./data/pglite
 cd backend
 cp .env.example .env
 npm install
-npm run db:setup     # Menjalankan migrasi skema + seed data awal
+npm run db:setup     # Menjalankan migrasi skema + seed data awal + seed soal PDF sampel
+npm run db:seed-pdfs # Hanya mengimpor soal dari GAKKA & JITSUGI PDF (idempoten)
 npm run dev          # Server berjalan di http://localhost:4000
 ```
 

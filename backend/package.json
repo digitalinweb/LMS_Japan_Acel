@@ -9,6 +9,7 @@
     "start": "node dist/server.js",
     "db:migrate": "tsx src/db/cli.ts migrate",
     "db:seed": "tsx src/db/cli.ts seed",
+    "db:seed-pdfs": "tsx src/db/cli.ts seed-pdfs",
     "db:setup": "tsx src/db/cli.ts setup",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
@@ -24,7 +25,9 @@
     "express-rate-limit": "^7.5.0",
     "helmet": "^8.0.0",
     "jsonwebtoken": "^9.0.2",
+    "mammoth": "^1.13.1",
     "multer": "^1.4.5-lts.1",
+    "pdf-parse": "^1.1.1",
     "pg": "^8.13.3",
     "swagger-ui-express": "^5.0.1",
     "zod": "^3.24.2"
@@ -37,6 +40,7 @@
     "@types/jsonwebtoken": "^9.0.9",
     "@types/multer": "^1.4.12",
     "@types/node": "^22.13.5",
+    "@types/pdf-parse": "^1.1.5",
     "@types/pg": "^8.11.11",
     "@types/supertest": "^6.0.2",
     "@types/swagger-ui-express": "^4.1.8",

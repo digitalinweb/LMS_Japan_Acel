@@ -329,13 +329,47 @@ export const openApiSpec = {
       post: { tags: ['Admin'], summary: 'Tambah soal (4 opsi, 1 benar)', responses: { 201: { description: 'Created' } } },
     },
     '/admin/questions/template': {
-      get: { tags: ['Admin'], summary: 'Unduh template Excel (.xlsx) impor soal', responses: { 200: { description: 'File .xlsx' } } },
+      get: {
+        tags: ['Admin'],
+        summary: 'Unduh template impor soal (xlsx atau panduan txt untuk Word/PDF)',
+        parameters: [
+          {
+            name: 'format',
+            in: 'query',
+            required: false,
+            schema: { type: 'string', enum: ['xlsx', 'txt'], default: 'xlsx' },
+          },
+        ],
+        responses: { 200: { description: 'File template (.xlsx atau .txt)' } },
+      },
     },
     '/admin/questions/import': {
       post: {
         tags: ['Admin'],
-        summary: 'Impor soal dari file Excel (.xlsx) secara transaksional',
-        responses: { 201: { description: 'Impor sukses' }, 422: { description: 'Validasi baris gagal' } },
+        summary: 'Impor bulk soal dari Excel (.xlsx), Word (.docx), atau PDF (.pdf) secara transaksional',
+        requestBody: {
+          required: true,
+          content: {
+            'multipart/form-data': {
+              schema: {
+                type: 'object',
+                required: ['module_id', 'file'],
+                properties: {
+                  module_id: { type: 'string', example: 'tg2-kenchiku' },
+                  file: { type: 'string', format: 'binary', description: 'File .xlsx, .docx, atau .pdf (maks 25MB)' },
+                  source_label: { type: 'string', example: 'Gakka (学科)' },
+                  default_correct_option: { type: 'string', enum: ['A', 'B', 'C', 'D'], default: 'A' },
+                  strict_answer_key: { type: 'boolean', default: false },
+                },
+              },
+            },
+          },
+        },
+        responses: {
+          201: { description: 'Impor sukses beserta ringkasan file_type & jumlah kunci jawaban' },
+          400: { description: 'Format file tidak didukung / tidak ada soal valid' },
+          422: { description: 'Validasi baris/soal gagal (seluruh batch di-rollback)' },
+        },
       },
     },
     '/admin/questions/{id}': {

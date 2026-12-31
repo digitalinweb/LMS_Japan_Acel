@@ -320,15 +320,34 @@ Parameter `:idOrSlug` menerima ID numerik (mis. `4`) maupun slug (mis. `tg2-kenc
 | `DELETE` | `/api/admin/lessons/:id` | Hapus bab |
 | `PUT` | `/api/admin/kana/:id` | Perbarui `audio_url`, `stroke_url`, `romaji`, `row_group`, `sort_order` huruf kana |
 
-#### Bank Soal & Impor Excel
+#### Bank Soal & Impor Bulk (`.xlsx`, `.docx`, `.pdf`)
 | Method | Path | Deskripsi |
 | :--- | :--- | :--- |
 | `GET` | `/api/admin/questions?module_id=&search=&page=&limit=` | Daftar soal terpaginasi beserta `options[]` |
 | `POST` | `/api/admin/questions` | Buat soal `{ module_id, text, image_url?, explanation?, options: [{ text, is_correct }] }` (tepat 4 opsi, tepat 1 benar) |
 | `PUT` | `/api/admin/questions/:id` | Ubah soal & 4 opsi |
 | `DELETE` | `/api/admin/questions/:id` | Hapus soal |
-| `GET` | `/api/admin/questions/template` | Unduh template Excel `.xlsx` untuk impor soal |
-| `POST` | `/api/admin/questions/import` | `multipart/form-data`: `module_id` + `file` (`.xlsx`). Validasi kolom: `text`, `image_url`, `option_a`, `option_b`, `option_c`, `option_d`, `correct_option` (`A`/`B`/`C`/`D`), `explanation`. Transaksional: jika ada 1 baris invalid, seluruh batch di-*rollback* dan mengembalikan `422` beserta daftar error per baris. |
+| `GET` | `/api/admin/questions/template?format=xlsx\|txt` | Unduh template impor soal: Excel `.xlsx` (default) atau panduan teks `.txt` untuk format Word/PDF |
+| `POST` | `/api/admin/questions/import` | `multipart/form-data`: `module_id` (wajib) + `file` (`.xlsx`, `.docx`, atau `.pdf`, maks **25MB**). Opsional: `source_label` (prefiks label sumber), `default_correct_option` (`A`/`B`/`C`/`D`, default `A` untuk Word/PDF tanpa kunci), `strict_answer_key` (`true`/`false`). Transaksional: jika ada 1 soal/baris invalid, seluruh batch di-*rollback* dan mengembalikan `422 IMPORT_VALIDATION_ERROR`. |
+
+**Response `POST /api/admin/questions/import` (`201`):**
+```json
+{
+  "imported_count": 167,
+  "file_type": "pdf",
+  "questions_with_explicit_key": 0,
+  "questions_using_default_key": 167,
+  "module_id": 4,
+  "module_slug": "tg2-kenchiku"
+}
+```
+
+**Format Standar Word (`.docx`) & PDF (`.pdf`):**
+- **Header bab (opsional):** `BAB 1`, `BAB 2`, dst.
+- **Awal soal:** `1:` / `1：` / `1.` / `Soal 1:`
+- **Opsi berurutan:** `A.`–`D.` (tandai `*A.` atau `[BENAR]`/`(KUNCI)` di akhir opsi untuk kunci jawaban)
+- **Metadata opsional:** `Jawaban: A` (atau `Kunci: A`), `Pembahasan: ...`, `Gambar: /uploads/...`
+- **Format Excel (`.xlsx`):** kolom `text`, `image_url`, `option_a`, `option_b`, `option_c`, `option_d`, `correct_option` (`A`/`B`/`C`/`D`), `explanation`.
 
 #### Setelan Ujian
 | Method | Path | Deskripsi |

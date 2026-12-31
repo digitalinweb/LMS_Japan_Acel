@@ -9,7 +9,12 @@ import { z } from 'zod';
 import { AppConfig } from '../config/env';
 import { Database } from '../db/client';
 import { requireRole } from '../middleware/auth';
-import { getAllModules, resolveModule } from '../services/access.service';
+import { resolveModule, getAllModules } from '../services/access.service';
+import {
+  AnswerLetter,
+  detectBulkFileType,
+  parseBulkQuestionsFile,
+} from '../services/questionImport.service';
 import { AppError, asyncHandler, parsePositiveInt } from '../utils/errors';
 
 const packageAssignmentSchema = z.object({
@@ -135,21 +140,6 @@ const ALLOWED_MEDIA_MIMES = new Set([
   'audio/webm',
 ]);
 
-function cellToString(value: ExcelJS.CellValue): string {
-  if (value === null || value === undefined) return '';
-  if (typeof value === 'string') return value.trim();
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value).trim();
-  if (value instanceof Date) return value.toISOString();
-  if (typeof value === 'object') {
-    if ('text' in value && typeof value.text === 'string') return value.text.trim();
-    if ('richText' in value && Array.isArray(value.richText)) {
-      return value.richText.map((part) => part.text).join('').trim();
-    }
-    if ('result' in value && value.result !== undefined) return String(value.result).trim();
-  }
-  return '';
-}
-
 function escapeCsvCell(value: unknown): string {
   const str = value === null || value === undefined ? '' : String(value);
   if (/[",\n\r]/.test(str)) {
@@ -187,13 +177,18 @@ export function createAdminRouter(
     },
   });
 
-  const excelUpload = multer({
+  const bulkQuestionUpload = multer({
     storage: multer.memoryStorage(),
-    limits: { fileSize: 10 * 1024 * 1024 },
+    limits: { fileSize: 25 * 1024 * 1024 },
     fileFilter: (_req, file, cb) => {
-      const ext = path.extname(file.originalname).toLowerCase();
-      if (ext !== '.xlsx') {
-        cb(new AppError(400, 'INVALID_FILE', 'File impor harus berformat .xlsx.'));
+      if (!detectBulkFileType(file.originalname)) {
+        cb(
+          new AppError(
+            400,
+            'INVALID_FILE',
+            'Format file impor harus .xlsx, .docx, atau .pdf.',
+          ),
+        );
         return;
       }
       cb(null, true);
@@ -898,7 +893,36 @@ export function createAdminRouter(
 
   router.get(
     '/questions/template',
-    asyncHandler(async (_req, res) => {
+    asyncHandler(async (req, res) => {
+      const format = String(req.query.format || 'xlsx').toLowerCase();
+
+      if (format === 'txt') {
+        const sampleTxt = [
+          'BAB 1',
+          '1:',
+          'Arti dari istilah 足場 (あしば) adalah …',
+          'A. Perancah (scaffolding)',
+          'B. Pondasi',
+          'C. Atap',
+          'D. Tulangan besi',
+          'Jawaban: A',
+          'Pembahasan: 足場 (あしば) berarti perancah / scaffolding.',
+          '',
+          '2:',
+          'Apa nama alat pelindung kepala di proyek konstruksi?',
+          '*A. ヘルメット (Helm keselamatan)',
+          'B. 手袋 (Sarung tangan)',
+          'C. 安全靴 (Sepatu keselamatan)',
+          'D. 保護メガネ (Kacamata pelindung)',
+          'Pembahasan: ヘルメット digunakan untuk melindungi kepala.',
+        ].join('\n');
+
+        res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="template-impor-soal.txt"');
+        res.send(sampleTxt);
+        return;
+      }
+
       const workbook = new ExcelJS.Workbook();
       const sheet = workbook.addWorksheet('Template Soal');
       sheet.columns = [
@@ -934,10 +958,14 @@ export function createAdminRouter(
 
   router.post(
     '/questions/import',
-    excelUpload.single('file'),
+    bulkQuestionUpload.single('file'),
     asyncHandler(async (req, res) => {
       if (!req.file) {
-        throw new AppError(400, 'INVALID_FILE', 'File Excel (.xlsx) wajib diunggah pada field file.');
+        throw new AppError(
+          400,
+          'INVALID_FILE',
+          'File (.xlsx, .docx, atau .pdf) wajib diunggah pada field file.',
+        );
       }
       const rawModuleId = req.body?.module_id;
       if (!rawModuleId) {
@@ -945,109 +973,35 @@ export function createAdminRouter(
       }
       const mod = await resolveModule(db, String(rawModuleId));
 
-      const workbook = new ExcelJS.Workbook();
-      await workbook.xlsx.load(req.file.buffer as unknown as ArrayBuffer);
-      const sheet = workbook.worksheets[0];
-      if (!sheet) {
-        throw new AppError(400, 'INVALID_FILE', 'Workbook Excel kosong.');
-      }
-
-      const headerRow = sheet.getRow(1);
-      const headers = new Map<string, number>();
-      headerRow.eachCell((cell, colNumber) => {
-        const key = cellToString(cell.value).toLowerCase();
-        if (key) headers.set(key, colNumber);
-      });
-
-      const requiredHeaders = [
-        'text',
-        'option_a',
-        'option_b',
-        'option_c',
-        'option_d',
-        'correct_option',
-      ];
-      const missingHeaders = requiredHeaders.filter((h) => !headers.has(h));
-      if (missingHeaders.length > 0) {
+      const sourceLabel = req.body?.source_label ? String(req.body.source_label).trim() : undefined;
+      const defaultKeyRaw = req.body?.default_correct_option
+        ? String(req.body.default_correct_option).trim().toUpperCase()
+        : 'A';
+      if (!['A', 'B', 'C', 'D'].includes(defaultKeyRaw)) {
         throw new AppError(
-          422,
-          'IMPORT_VALIDATION_ERROR',
-          `Kolom wajib tidak ditemukan: ${missingHeaders.join(', ')}`,
-          { missing_headers: missingHeaders },
+          400,
+          'VALIDATION_ERROR',
+          'Field default_correct_option harus bernilai A, B, C, atau D.',
         );
       }
+      const strictAnswerKey =
+        String(req.body?.strict_answer_key || '').toLowerCase() === 'true' ||
+        String(req.body?.strict_answer_key || '') === '1';
 
-      const parsedRows: Array<{
-        text: string;
-        image_url: string | null;
-        options: string[];
-        correctIndex: number;
-        explanation: string;
-      }> = [];
-      const rowErrors: Array<{ row: number; message: string }> = [];
+      const { fileType, questions: parsedRows } = await parseBulkQuestionsFile(
+        req.file.originalname,
+        req.file.buffer,
+        {
+          sourceLabel,
+          defaultCorrectOption: defaultKeyRaw as AnswerLetter,
+          strictAnswerKey,
+        },
+      );
 
-      const letterToIndex: Record<string, number> = { A: 0, B: 1, C: 2, D: 3 };
-
-      for (let r = 2; r <= sheet.rowCount; r++) {
-        const row = sheet.getRow(r);
-        const text = cellToString(row.getCell(headers.get('text')!).value);
-        const optA = cellToString(row.getCell(headers.get('option_a')!).value);
-        const optB = cellToString(row.getCell(headers.get('option_b')!).value);
-        const optC = cellToString(row.getCell(headers.get('option_c')!).value);
-        const optD = cellToString(row.getCell(headers.get('option_d')!).value);
-        const correctRaw = cellToString(row.getCell(headers.get('correct_option')!).value).toUpperCase();
-        const imageUrl = headers.has('image_url')
-          ? cellToString(row.getCell(headers.get('image_url')!).value)
-          : '';
-        const explanation = headers.has('explanation')
-          ? cellToString(row.getCell(headers.get('explanation')!).value)
-          : '';
-
-        // Skip completely empty trailing rows
-        if (!text && !optA && !optB && !optC && !optD && !correctRaw) {
-          continue;
-        }
-
-        if (!text) {
-          rowErrors.push({ row: r, message: 'Kolom text tidak boleh kosong.' });
-          continue;
-        }
-        if (!optA || !optB || !optC || !optD) {
-          rowErrors.push({ row: r, message: 'Keempat opsi (option_a s.d. option_d) wajib diisi.' });
-          continue;
-        }
-        if (!(correctRaw in letterToIndex)) {
-          rowErrors.push({
-            row: r,
-            message: `Kolom correct_option harus A, B, C, atau D (diterima: "${correctRaw}").`,
-          });
-          continue;
-        }
-
-        parsedRows.push({
-          text,
-          image_url: imageUrl || null,
-          options: [optA, optB, optC, optD],
-          correctIndex: letterToIndex[correctRaw],
-          explanation,
-        });
-      }
-
-      if (rowErrors.length > 0) {
-        throw new AppError(
-          422,
-          'IMPORT_VALIDATION_ERROR',
-          `Terdapat ${rowErrors.length} baris tidak valid. Tidak ada data yang diimpor.`,
-          { errors: rowErrors },
-        );
-      }
-
-      if (parsedRows.length === 0) {
-        throw new AppError(400, 'INVALID_FILE', 'Tidak ada baris soal untuk diimpor.');
-      }
-
+      let explicitKeyCount = 0;
       await db.withTransaction(async (tx) => {
         for (const item of parsedRows) {
+          if (item.hasExplicitKey) explicitKeyCount++;
           const inserted = await tx.query<{ id: number }>(
             `INSERT INTO questions (module_id, text, image_url, explanation)
              VALUES ($1, $2, $3, $4)
@@ -1067,6 +1021,9 @@ export function createAdminRouter(
 
       res.status(201).json({
         imported_count: parsedRows.length,
+        file_type: fileType,
+        questions_with_explicit_key: explicitKeyCount,
+        questions_using_default_key: parsedRows.length - explicitKeyCount,
         module_id: mod.id,
         module_slug: mod.slug,
       });
